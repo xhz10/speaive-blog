@@ -67,13 +67,13 @@ server {
 
 公网只开放 `80/443`。修改域名后要重新执行 `./scripts/docker-up.sh`，因为站点地址也参与 Astro 构建期配置。
 
-### 端口：默认 4321，本机已用 override 改为 9266
+### 核对前后端端口
 
-仓库里的 `docker-compose.override.yml` 把前端发布到宿主机的 `127.0.0.1:9266`、后端容器内端口改为 `9265`（仅 docker 内网可达）。所以本机实际反代地址是 `127.0.0.1:9266`，不是 4321：
+前端宿主端口由 `docker-compose.yml` 中的 `SPEAIVE_PORT` 控制，默认 4321。`docker-compose.override.yml` 只把后端容器内端口和前端访问后端的端口改为 9265。以 `docker compose port frontend 4321` 的实际输出为准。若映射到回环端口 9266，反向代理可写为
 
 ```nginx
 location / {
-    proxy_pass http://127.0.0.1:9266;   # 未用 override 时这里是 4321
+    proxy_pass http://127.0.0.1:9266;
     ...
 }
 ```
@@ -118,7 +118,7 @@ git pull --ff-only origin main
 ./scripts/docker-up.sh
 ```
 
-以后更新继续在该分支执行 `git pull --ff-only` 和 `./scripts/docker-up.sh`。脚本本身不需要为权限、AI 摘要、评论线程、会员 Agent、小说片段或创作闭环功能修改；它会重建镜像，Flyway 会在后端启动时按 `V1 -> V2 -> V3 -> V4 -> V5 -> V6 -> V7 -> V8 -> V9` 迁移数据库。更新程序和重建容器不会删除文章、小说片段、灵感、作品集、分享授权、会员、Agent、摘要、评论、修订或图片。
+以后更新继续在该分支执行 `git pull --ff-only` 和 `./scripts/docker-up.sh`。后端启动时由 Flyway 执行迁移。应审查基础设施模块 `src/main/java/db/migration` 和 `src/main/resources/db/migration` 两个目录的全部版本差异，确认备份可恢复且回退版本兼容。
 
 AI 评论默认关闭。需要启用时，在 `.env` 增加 `SPEAIVE_AI_ENABLED=true`、`SPEAIVE_AI_MODEL_CHAT=openai`、模型密钥、服务地址和默认模型，然后再次执行同一个 `./scripts/docker-up.sh`。会员自动评论默认开启调度，但只有 AI 总开关开启后才会执行；扫描周期、批量、重试和数量上限可用 `SPEAIVE_AI_COMMUNITY_*` 参数调整。完整模型配置见 [ai-comments.md](ai-comments.md)，邀请码、审核、自动任务和停机开关见 [community-agents.md](community-agents.md)。
 

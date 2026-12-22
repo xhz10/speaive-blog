@@ -35,6 +35,8 @@ jobs:
       - run: pnpm check
       - run: pnpm test
       - run: pnpm build:frontend
+      - name: Verify clean release artifacts and Compose layout
+        run: python3 -B deploy/actions/test_snapshot.py -v
       - if: always()
         run: echo "Frontend $GITHUB_SHA — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
 
@@ -71,7 +73,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/lint.tgz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" .github/workflows/ci.yml
           sh -n deploy/actions/ssh-entry.sh
-          shellcheck deploy/actions/ssh-entry.sh
+          sh -n scripts/docker-up.sh
+          shellcheck -x deploy/actions/ssh-entry.sh scripts/docker-up.sh
       - run: python3 -B deploy/actions/test_release.py -v
       - if: always()
         run: echo "Offline deployment rehearsal — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
@@ -92,6 +95,8 @@ jobs:
           ENABLED: ${{ vars.PRODUCTION_DEPLOY_ENABLED }}
           MANUAL: ${{ inputs.deploy }}
           AFTER: ${{ github.event.after }}
+          CREATED: ${{ github.event.created }}
+          EVENT_REF: ${{ github.event.ref }}
           FORCED: ${{ github.event.forced }}
           DELETED: ${{ github.event.deleted }}
         run: |
@@ -101,7 +106,8 @@ jobs:
                 "$ENABLED" == true && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             case "$GITHUB_EVENT_NAME" in
               push)
-                if [[ "$AFTER" == "$GITHUB_SHA" && "$FORCED" == false && "$DELETED" == false ]]; then
+                if [[ "$EVENT_REF" == "$GITHUB_REF" && "$AFTER" == "$GITHUB_SHA" &&
+                      "$CREATED" == false && "$FORCED" == false && "$DELETED" == false ]]; then
                   approved=true
                 fi ;;
               workflow_dispatch)
@@ -117,7 +123,8 @@ jobs:
           echo "Checks passed for $GITHUB_SHA. Production requested and authorized: $approved." >> "$GITHUB_STEP_SUMMARY"
 
   production:
-    name: Deploy production
+    # The host checks the full ref here. head_branch alone cannot distinguish a tag.
+    name: Deploy production (${{ github.event_name }} ${{ github.ref }})
     needs: [frontend, backend, rehearsal, gate]
     if: >-
       github.repository == 'xhz10/speaive-blog' && github.ref == 'refs/heads/main' &&
@@ -170,7 +177,7 @@ jobs:
             fi
             exit 1
           fi
-          grep -Fxq "healthy $GITHUB_SHA" "$tmp/result"
+          printf 'healthy %s\n' "$GITHUB_SHA" | cmp -s - "$tmp/result"
       - if: always()
         env:
           RESULT: ${{ job.status }}

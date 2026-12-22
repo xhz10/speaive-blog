@@ -57,6 +57,7 @@ class HostTests(unittest.TestCase):
         self.origin = self.root / "source"
         self.state = self.root / "state"
         self.state.mkdir()
+        self.config = self.root / "dummy-config"
         self.http.requests = []
         self.ok = (200, b'{"status":"ok"}')
         self.http.reply = self.ok
@@ -66,21 +67,74 @@ class HostTests(unittest.TestCase):
                    GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.invalid")
         for context in (patch.dict(os.environ, env, clear=True),
                         patch.multiple(release, APP=self.app, STATE=self.state,
-                                       ORIGIN=str(self.origin)),
+                                       ORIGIN=str(self.origin), CONFIG=self.config,
+                                       UP=str(HERE.parents[1] / "scripts/docker-up.sh")),
                         patch.object(release.time, "sleep", return_value=None)):
             context.start()
             self.addCleanup(context.stop)
         git(self.root, "init", "-b", "main", "source")
-        (self.origin / "scripts").mkdir()
-        executable(self.origin / "scripts/docker-up.sh", """
-test "$*" = '--wait-timeout 240'
-git rev-parse HEAD >> ../builds
-test ! -f ../fail
-""")
-        (self.origin / ".gitignore").write_text("host-only/\n")
-        executable(self.root / "docker", f"""
-test "$*" = 'compose port frontend 4321'
-echo 127.0.0.1:{self.http.server_port}
+        for filename in release.COMPOSE_BLOBS:
+            (self.origin / filename).write_bytes((HERE.parents[1] / filename).read_bytes())
+        (self.origin / ".gitignore").write_text("host-only/\ntarget/\n")
+        self.layout = dict(data=str(self.root / "media"), keys=str(self.root / "protected"),
+                           user="1200:1201", port=str(self.http.server_port))
+        self.live = {
+            "postgres": {"State.Health.Status": "healthy", "Mounts": [
+                dict(Type="volume", Name="speaive-blog_postgres_data", RW=True,
+                     Destination="/var/lib/postgresql/data")]},
+            "backend": {"Config.User": self.layout["user"], "Mounts": [
+                dict(Type="bind", Source=self.layout["data"], Destination="/data", RW=True),
+                dict(Type="bind", Source=self.layout["keys"], Destination="/run/content-secrets",
+                     RW=False)]},
+            "frontend": {"HostConfig.PortBindings": {"4321/tcp": [
+                dict(HostIp="127.0.0.1", HostPort=self.layout["port"])]}},
+        }
+        for service in release.APPS:
+            self.live[service].update({"State.Health.Status": "healthy", "Image": "sha256:" + "1" * 64})
+        real_execute = release.execute
+
+        def fake_execute(*args, **kwargs):
+            if args[0] != "docker":
+                return real_execute(*args, **kwargs)
+            if args[1] == "ps":
+                self.assertIn("label=com.docker.compose.project=speaive-blog", args)
+                return "\n".join(f"{name} {name}" for name in self.live)
+            if args[1] == "container":
+                field = args[-2][len("{{json ."):-2]
+                return json.dumps(self.live[args[-1]][field])
+            self.assertEqual(args[1:3], ("image", "inspect"))
+            return "sha256:" + "1" * 64
+
+        docker = patch.object(release, "execute", fake_execute)
+        docker.start()
+        self.addCleanup(docker.stop)
+        # Run the installed script's real release branch against a fake Compose CLI.
+        executable(self.root / "docker", """
+test "$1 $2 $3 $4 $5" = "compose --project-name speaive-blog --project-directory $PWD"
+test "$6 $7 $8 $9" = "--env-file $HOME/dummy-config -f docker-compose.yml"
+shift 9
+test "$1 $2 $3 $4" = "-f docker-compose.override.yml -f $SPEAIVE_DEPLOY_OVERLAY"
+shift 4
+test "$PWD" != "$HOME/app"
+test ! -e .git
+test "$SPEAIVE_RUNTIME_UID:$SPEAIVE_RUNTIME_GID" = "1200:1201"
+test "$SPEAIVE_DATA_DIR" = "$HOME/media"
+test "$SPEAIVE_CONTENT_SECRET_DIR" = "$HOME/protected"
+case "$1" in
+  build)
+    test "$*" = 'build backend frontend'
+    echo "$PWD" >> "$HOME/contexts"
+    if test -f "$HOME/change"; then echo changed > "$HOME/app/version"; fi
+    test ! -e src/pages/target/local-probe.ts
+    test ! -e public/target/local-marker.txt
+    cat version >> "$HOME/builds"
+    test ! -f "$HOME/fail" ;;
+  up)
+    test "$*" = 'up --no-build --pull never --no-deps --detach --wait --wait-timeout 240 backend frontend'
+    cat version >> "$HOME/starts"
+    test ! -f "$HOME/fail-start" ;;
+  *) exit 1 ;;
+esac
 """)
         self.base = self.commit("baseline")
         git(self.root, "clone", str(self.origin), "app")
@@ -88,7 +142,7 @@ echo 127.0.0.1:{self.http.server_port}
         self.tip = self.commit("release")
 
     def commit(self, text):
-        (self.origin / "version").write_text(text)
+        (self.origin / "version").write_text(text + "\n")
         git(self.origin, "add", ".")
         git(self.origin, "commit", "-m", text)
         return git(self.origin, "rev-parse", "HEAD")
@@ -98,14 +152,16 @@ echo 127.0.0.1:{self.http.server_port}
 
     def request(self, sha, event="push", run_changes=None, change_job=None):
         repo = {"id": 1320277344}
-        run = dict(id=15, run_attempt=2, status="in_progress", repository=repo,
+        run = dict(id=15, run_attempt=2, status="in_progress", conclusion=None, repository=repo,
+                   workflow_id=464081607,
                    head_repository=repo, path=".github/workflows/ci.yml",
                    event=event, head_sha=sha, head_branch="main")
         run.update(run_changes or {})
-        jobs = [dict(name=name, head_sha=sha, run_id=15, run_attempt=2, status="completed",
+        jobs = [dict(name=name, head_branch="main", head_sha=sha, run_id=15, run_attempt=2, status="completed",
                      conclusion="success") for name in
                 ("Frontend", "Backend", "Deployment rehearsal", "Release gate")]
-        jobs.append(dict(name="Deploy production", head_sha=sha, run_id=15,
+        jobs.append(dict(name=f"Deploy production ({event} refs/heads/main)",
+                         head_branch="main", head_sha=sha, run_id=15,
                          run_attempt=2, status="in_progress", conclusion=None))
         if change_job:
             change_job(jobs)
@@ -124,7 +180,7 @@ echo 127.0.0.1:{self.http.server_port}
         self.assertEqual(self.request(self.tip), self.tip)
         self.assertEqual(self.request(self.tip, event="workflow_dispatch"), self.tip)
         self.assertEqual((private / "media").read_text(), "untouched")
-        self.assertEqual((self.root / "builds").read_text().splitlines(), [self.tip])
+        self.assertEqual((self.root / "builds").read_text().splitlines(), ["release"])
         self.assertEqual(self.http.requests, ["/api/health"] * 3)
         self.assertEqual(self.status()["previous"], self.base)
 
@@ -138,13 +194,18 @@ echo 127.0.0.1:{self.http.server_port}
     def test_reject_wrong_run_and_unverified_jobs(self):
         for change in (dict(event="pull_request"), dict(event="pull_request_target"),
                        dict(head_branch="feature"), dict(head_sha=self.base),
-                       dict(run_attempt=1), dict(status="completed"),
+                       dict(run_attempt=1), dict(status="completed"), dict(workflow_id=1),
+                       dict(path=".github/workflows/ci.yml@main"), dict(repository={"id": 2}),
                        dict(path=".github/workflows/other.yml"), dict(head_repository={"id": 1})):
             with self.subTest(change=change), self.assertRaises(release.Refused):
                 self.request(self.tip, run_changes=change)
         for mutate in (lambda jobs: jobs.pop(1),
                        lambda jobs: jobs[0].update(conclusion="failure"),
                        lambda jobs: jobs[1].update(run_attempt=1),
+                       lambda jobs: jobs[1].pop("run_attempt"),
+                       lambda jobs: jobs[1].update(head_branch="other"),
+                       lambda jobs: jobs[1].update(head_sha=self.base),
+                       lambda jobs: jobs[-1].update(name="Deploy production (push refs/tags/main)"),
                        lambda jobs: jobs[-1].update(status="skipped")):
             with self.assertRaises(release.Refused):
                 self.request(self.tip, change_job=mutate)
@@ -198,8 +259,7 @@ echo 127.0.0.1:{self.http.server_port}
             (path / "host-only/media").write_text(path.name)
         git(self.origin, "add", "-f", "host-only/media")
         collision = self.commit("collision")
-        with self.assertRaises(release.Refused):
-            self.request(collision)
+        self.assertEqual(self.request(collision), collision)
         self.assertEqual((self.app / "host-only/media").read_text(), "app")
 
     def test_reserved_names_never_enter_checkout(self):
@@ -213,8 +273,10 @@ echo 127.0.0.1:{self.http.server_port}
         with self.assertRaises(release.Refused):
             release.locked_release([], f"rollback {self.tip} {self.base}")
         self.assertEqual(self.rollback(), self.base)
-        self.assertEqual(self.status(), dict(phase="healthy", head=self.base,
-                                             latest=self.tip, previous=None))
+        self.assertEqual(self.status()["phase"], "healthy")
+        self.assertEqual(self.status()["head"], self.base)
+        self.assertEqual(self.status()["latest"], self.tip)
+        self.assertIsNone(self.status()["previous"])
         with self.assertRaises(release.Refused):
             self.rollback()
 
@@ -258,22 +320,89 @@ echo 127.0.0.1:{self.http.server_port}
         self.assertEqual(self.request(fixed), fixed)
         self.assertEqual(self.status()["previous"], self.base)
 
-    def test_build_failure_and_recovery(self):
+    def test_build_failure_never_switches_and_failed_start_can_roll_back(self):
         (self.root / "fail").touch()
         with self.assertRaisesRegex(release.Refused, "Compose"):
             self.request(self.tip)
+        self.assertFalse((self.root / "starts").exists())
+        self.assertEqual(self.status()["head"], self.base)
         (self.root / "fail").unlink()
-        self.assertEqual(self.rollback(), self.base)
-        self.assertEqual((self.root / "builds").read_text().splitlines(), [self.tip, self.base])
+        (self.root / "fail-start").touch()
+        with self.assertRaisesRegex(release.Refused, "Compose"):
+            self.request(self.tip)
+        self.assertEqual(self.status()["phase"], "pending")
+        (self.root / "fail-start").unlink()
+        del self.live["backend"]
+        with self.assertRaisesRegex(release.Refused, "services"):
+            self.rollback()
+        self.assertEqual(self.status()["phase"], "rolling-back")
+
+    def test_worktree_changes_during_build_prevent_start(self):
+        (self.root / "change").touch()
+        with self.assertRaisesRegex(release.Refused, "dirty"):
+            self.request(self.tip)
+        self.assertEqual((self.root / "builds").read_text(), "release\n")
+        self.assertEqual((self.app / "version").read_text(), "changed\n")
+        self.assertFalse((self.root / "starts").exists())
+        self.assertEqual(self.status()["head"], self.base)
+
+    def test_recheck_run_and_main_after_build(self):
+        original = release.compose
+
+        def advance(*args):
+            original(*args)
+            self.commit("new main")
+
+        with patch.object(release, "compose", advance), self.assertRaisesRegex(release.Refused, "stale"):
+            self.request(self.tip)
+        newer = git(self.origin, "rev-parse", "HEAD")
+        with patch.object(release, "verify_run", side_effect=[None, release.Refused("inactive")]):
+            with self.assertRaisesRegex(release.Refused, "inactive"):
+                self.request(newer)
+        self.assertFalse((self.root / "starts").exists())
+        self.assertEqual(self.status()["head"], self.base)
+
+    def test_ignored_inputs_absent_on_release_and_rollback(self):
+        for name in ("src/pages/target/local-probe.ts", "public/target/local-marker.txt"):
+            path = self.app / name
+            path.parent.mkdir(parents=True)
+            path.write_text("ignored")
+        self.assertEqual(git(self.app, "status", "--porcelain"), "")
+        self.request(self.tip)
+        self.rollback()
+        self.assertEqual((self.root / "builds").read_text().splitlines(), ["release", "baseline"])
+        contexts = (self.root / "contexts").read_text().splitlines()
+        self.assertEqual(len(set(contexts)), 2)
+        self.assertTrue(all(not Path(path).exists() for path in contexts))
+        self.assertEqual((self.app / "version").read_text(), "baseline\n")
+        self.assertEqual((self.app / "public/target/local-marker.txt").read_text(), "ignored")
+
+    def test_reject_unreviewed_topology_and_host_drift(self):
+        (self.origin / "docker-compose.yml").write_text("services: {}")
+        with self.assertRaisesRegex(release.Refused, "unreviewed"):
+            self.request(self.commit("change services"))
+        with patch.dict(self.live["backend"]["Mounts"][0], Source="/other"):
+            with self.assertRaisesRegex(release.Refused, "layout"):
+                release.host_layout(self.layout)
+        with patch.dict(self.live["postgres"]["Mounts"][0], Name="different"):
+            with self.assertRaisesRegex(release.Refused, "database"):
+                release.host_layout(self.layout)
+        self.assertFalse((self.root / "builds").exists())
+
+    def test_old_running_image_cannot_pass_health(self):
+        self.live["backend"]["Image"] = "sha256:" + "2" * 64
+        with self.assertRaisesRegex(release.Refused, "image mismatch"):
+            self.request(self.tip)
+        self.assertEqual(self.status()["phase"], "pending")
 
     def test_health_rejects_redirect_or_false_success(self):
         for reply in ((302, b""), (200, b"<html>"), (200, b'{"status":"error"}')):
             self.http.reply = reply
             with self.assertRaisesRegex(release.Refused, "health"):
-                release.healthy()
-        executable(self.root / "docker", "echo 0.0.0.0:4321")
+                release.healthy(self.layout["port"])
+        self.live["frontend"]["HostConfig.PortBindings"]["4321/tcp"][0]["HostIp"] = "0.0.0.0"
         with self.assertRaisesRegex(release.Refused, "binding"):
-            release.healthy()
+            release.host_layout(self.layout)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -325,6 +454,7 @@ echo "$RESPONSE"
             self.assertEqual(argv[-2:], ["blog-ci@example.invalid", f"deploy {sha} 15 2"])
             self.assertFalse(Path(argv[argv.index("-i") + 1]).exists())
             for change in (dict(RESPONSE="failed"), dict(RESPONSE="healthy other"),
+                           dict(RESPONSE=f"unexpected\nhealthy {sha}"),
                            dict(HOST="-oProxyCommand=x"), dict(PORT="22;true"),
                            dict(HOST_KEY="*"), dict(GITHUB_RUN_ID="3;true")):
                 with self.subTest(change=change):
@@ -338,7 +468,7 @@ echo "$RESPONSE"
                         GITHUB_SHA="a" * 40, GITHUB_REF="refs/heads/main",
                         GITHUB_REF_PROTECTED="true", GITHUB_EVENT_NAME="push", ENABLED="true",
                         AFTER="a" * 40, FORCED="false", DELETED="false", MANUAL="false",
-                        TIP="a" * 40)
+                        TIP="a" * 40, CREATED="false", EVENT_REF="refs/heads/main")
         cases = [
             (True, {}), (True, dict(GITHUB_EVENT_NAME="workflow_dispatch", MANUAL="true")),
             (False, dict(GITHUB_EVENT_NAME="workflow_dispatch")),
@@ -349,7 +479,8 @@ echo "$RESPONSE"
             (False, dict(GITHUB_REF_PROTECTED="false")), (False, dict(ENABLED="")),
             (False, dict(ENABLED="TRUE")), (False, dict(GITHUB_REPOSITORY_ID="1")),
             (False, dict(FORCED="true")), (False, dict(DELETED="true")),
-            (False, dict(TIP="b" * 40)),
+            (False, dict(TIP="b" * 40)), (False, dict(CREATED="true")),
+            (False, dict(EVENT_REF="refs/heads/dev")),
             (False, dict(AFTER="b" * 40)), (False, dict(GITHUB_SHA="main;exit 0")),
         ]
         for expected, change in cases:

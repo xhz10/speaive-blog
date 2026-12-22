@@ -104,7 +104,7 @@ sudo -u blog-app cat /var/lib/speaive-deploy/release.json
 
 ## 入口校验与切换时点
 
-Actions 预检最新 `main`，生产 SSH 只传 `deploy <sha> <run_id> <attempt>`。服务器在独占锁内使用公开 [运行尝试](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt)与[该次作业](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)接口，固定 API 版本 `2022-11-28`、源仓库和目标仓库 ID、工作流 ID 和路径。要求 push 或手动事件、完整 SHA、main、同一尝试、四项前置检查成功及唯一运行中的部署作业。部署作业名含事件和完整 ref，补足 `head_branch` 无法区分同名 tag 的问题。字段缺失、格式不符或作业不全均拒绝，使用 **Re-run all jobs** 重新验证。授权前须复核目标主机访问 API 的能力及首次 main、手动和重跑响应，不能用分支或 PR 的成功代替。
+Actions 预检最新 `main`，生产 SSH 只传 `deploy <sha> <run_id> <attempt>`。服务器在独占锁内使用公开 [运行尝试](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt)与[该次作业](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)接口，固定 API 版本 `2022-11-28`、源仓库和目标仓库 ID、工作流 ID 和路径。要求 push 或手动事件、完整 SHA、main、同一尝试、四项前置检查成功及唯一运行中的部署作业。已完成的门禁作业名含事件和完整 ref，补足 `head_branch` 无法区分同名 tag 的问题。字段缺失、格式不符或作业不全均拒绝，使用 **Re-run all jobs** 重新验证。授权前须复核目标主机访问 API 的能力及首次 main、手动和重跑响应，不能用分支或 PR 的成功代替。
 
 1. 正式仓库的 `refs/heads/main` 只获取到私有 Git 引用，须等于目标且继承历史最高发布版本。程序不切换、不清理原工作树。状态文件的 `checkout` 始终对应初始化时的本地 HEAD，`head` 表示当前尝试或已发布的版本。原目录有修改、隐藏索引标记、分支或基线不符时停止。
 2. 每次发布和回退从提交树直接写出普通 Git blob 到新建的私有目录。拒绝符号链接和子模块。配置覆盖文件放在构建上下文外，显式指定两份受审 Compose 文件和项目名。镜像按 SHA 标记，构建上限 30 分钟。构建失败时尚未改动运行服务或健康记录。

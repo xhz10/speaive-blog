@@ -159,8 +159,8 @@ esac
         run.update(run_changes or {})
         jobs = [dict(name=name, head_branch="main", head_sha=sha, run_id=15, run_attempt=2, status="completed",
                      conclusion="success") for name in
-                ("Frontend", "Backend", "Deployment rehearsal", "Release gate")]
-        jobs.append(dict(name=f"Deploy production ({event} refs/heads/main)",
+                ("Frontend", "Backend", "Deployment rehearsal", f"Release gate ({event} refs/heads/main)")]
+        jobs.append(dict(name="Deploy production",
                          head_branch="main", head_sha=sha, run_id=15,
                          run_attempt=2, status="in_progress", conclusion=None))
         if change_job:
@@ -205,7 +205,9 @@ esac
                        lambda jobs: jobs[1].pop("run_attempt"),
                        lambda jobs: jobs[1].update(head_branch="other"),
                        lambda jobs: jobs[1].update(head_sha=self.base),
-                       lambda jobs: jobs[-1].update(name="Deploy production (push refs/tags/main)"),
+                       lambda jobs: jobs[3].update(name="Release gate (push refs/tags/main)"),
+                       lambda jobs: jobs[3].update(name="Release gate (workflow_dispatch refs/heads/main)"),
+                       lambda jobs: jobs[3].update(name="Release gate"),
                        lambda jobs: jobs[-1].update(status="skipped")):
             with self.assertRaises(release.Refused):
                 self.request(self.tip, change_job=mutate)

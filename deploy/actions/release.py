@@ -31,7 +31,7 @@ COMPOSE_BLOBS = {
 ORIGIN = f"https://github.com/{REPO}.git"
 SHA = r"[0-9a-f]{40}"
 REQUEST = re.compile(rf"deploy ({SHA}) ([1-9][0-9]{{0,19}}) ([1-9][0-9]{{0,8}})")
-CHECKS = {"Frontend", "Backend", "Deployment rehearsal", "Release gate"}
+CHECKS = {"Frontend", "Backend", "Deployment rehearsal"}
 
 
 class Refused(Exception):
@@ -74,15 +74,15 @@ def verify_run(sha, run, attempt):
             "wrong or inactive run")
     data = github(path + "/jobs")
     jobs = data.get("jobs", [])
-    deployment = f"Deploy production ({event} refs/heads/main)"
-    require(data.get("total_count") == len(jobs) == len(CHECKS) + 1
-            and {job.get("name") for job in jobs} == CHECKS | {deployment},
+    checks = CHECKS | {f"Release gate ({event} refs/heads/main)"}
+    require(data.get("total_count") == len(jobs) == len(checks) + 1
+            and {job.get("name") for job in jobs} == checks | {"Deploy production"},
             "unexpected jobs, rerun all jobs")
     for job in jobs:
         require(job.get("head_sha") == sha and job.get("run_id") == int(run)
                 and job.get("head_branch") == "main" and job.get("run_attempt") == int(attempt),
                 "wrong job revision")
-        if job["name"] in CHECKS:
+        if job["name"] in checks:
             require(job.get("status") == "completed" and job.get("conclusion") == "success",
                     "checks not successful")
         else:

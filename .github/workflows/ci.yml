@@ -80,7 +80,9 @@ jobs:
         run: echo "Offline deployment rehearsal — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
 
   gate:
-    name: Release gate
+    # The host checks this completed job's full ref. Skipped jobs may retain
+    # literal expressions, and head_branch alone cannot distinguish a tag.
+    name: Release gate (${{ github.event_name }} ${{ github.ref }})
     needs: [frontend, backend, rehearsal]
     runs-on: ubuntu-24.04
     permissions: {}
@@ -123,8 +125,7 @@ jobs:
           echo "Checks passed for $GITHUB_SHA. Production requested and authorized: $approved." >> "$GITHUB_STEP_SUMMARY"
 
   production:
-    # The host checks the full ref here. head_branch alone cannot distinguish a tag.
-    name: Deploy production (${{ github.event_name }} ${{ github.ref }})
+    name: Deploy production
     needs: [frontend, backend, rehearsal, gate]
     if: >-
       github.repository == 'xhz10/speaive-blog' && github.ref == 'refs/heads/main' &&

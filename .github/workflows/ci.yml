@@ -1,0 +1,177 @@
+name: Blog CI and release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy this protected main run after all checks pass
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ASTRO_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm install --global pnpm@11.9.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm test
+      - run: pnpm build:frontend
+      - if: always()
+        run: echo "Frontend $GITHUB_SHA — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: docker info --format '{{.ServerVersion}}'
+      - run: ./mvnw -B -ntp clean verify
+        working-directory: backend
+      - if: always()
+        run: echo "Backend $GITHUB_SHA — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+  rehearsal:
+    name: Deployment rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint workflow and SSH entry
+        run: |
+          curl -fsSL --retry 2 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/lint.tgz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/lint.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/lint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" .github/workflows/ci.yml
+          sh -n deploy/actions/ssh-entry.sh
+          shellcheck deploy/actions/ssh-entry.sh
+      - run: python3 -B deploy/actions/test_release.py -v
+      - if: always()
+        run: echo "Offline deployment rehearsal — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    name: Release gate
+    needs: [frontend, backend, rehearsal]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    outputs:
+      approved: ${{ steps.check.outputs.approved }}
+    steps:
+      # Exact comparisons here are case-sensitive, unlike Actions expressions.
+      - id: check
+        shell: bash
+        env:
+          ENABLED: ${{ vars.PRODUCTION_DEPLOY_ENABLED }}
+          MANUAL: ${{ inputs.deploy }}
+          AFTER: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+          DELETED: ${{ github.event.deleted }}
+        run: |
+          approved=false
+          if [[ "$GITHUB_REPOSITORY" == xhz10/speaive-blog && "$GITHUB_REPOSITORY_ID" == 1320277344 &&
+                "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true &&
+                "$ENABLED" == true && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            case "$GITHUB_EVENT_NAME" in
+              push)
+                if [[ "$AFTER" == "$GITHUB_SHA" && "$FORCED" == false && "$DELETED" == false ]]; then
+                  approved=true
+                fi ;;
+              workflow_dispatch)
+                if [[ "$MANUAL" == true ]]; then approved=true; fi ;;
+            esac
+          fi
+          # An old rerun should not even enter the environment or replace queued work.
+          if [[ "$approved" == true ]]; then
+            tip=$(git ls-remote --exit-code --refs https://github.com/xhz10/speaive-blog.git refs/heads/main | cut -f1)
+            if [[ "$tip" != "$GITHUB_SHA" ]]; then approved=false; fi
+          fi
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+          echo "Checks passed for $GITHUB_SHA. Production requested and authorized: $approved." >> "$GITHUB_STEP_SUMMARY"
+
+  production:
+    name: Deploy production
+    needs: [frontend, backend, rehearsal, gate]
+    if: >-
+      github.repository == 'xhz10/speaive-blog' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && needs.gate.outputs.approved == 'true' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy))
+    environment: production
+    permissions: {}
+    concurrency:
+      group: speaive-blog-production
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # No checkout, downloaded artifacts or third-party actions in this job.
+      - name: Request verified commit over pinned SSH
+        shell: bash
+        env:
+          HOST: ${{ secrets.BLOG_SSH_HOST }}
+          PORT: ${{ secrets.BLOG_SSH_PORT }}
+          HOST_KEY: ${{ secrets.BLOG_HOST_ED25519 }}
+          DEPLOY_KEY: ${{ secrets.BLOG_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$PORT" =~ ^[1-9][0-9]{0,4}$ && "$PORT" -le 65535 ]] || exit 1
+          [[ "$HOST_KEY" =~ ^[A-Za-z0-9+/]{68}$ && -n "$DEPLOY_KEY" ]] || exit 1
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          printf 'speaive-production ssh-ed25519 %s\n' "$HOST_KEY" > "$tmp/hosts"
+          printf '%s\n' "$DEPLOY_KEY" > "$tmp/key"
+          unset DEPLOY_KEY HOST_KEY
+          if ! ssh -F /dev/null -nT -i "$tmp/key" -p "$PORT" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=speaive-production \
+            -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no \
+            -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$tmp/hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=5 \
+            "blog-ci@$HOST" "deploy $GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" \
+            > "$tmp/result" 2> "$tmp/error"; then
+            # Emit fixed messages only. SSH diagnostics can contain connection details.
+            if grep -Fxq 'health check failed' "$tmp/error"; then
+              echo '::error::Health check failed. Inspect release state and rollback compatibility.'
+            elif grep -Fxq 'Compose failed' "$tmp/error"; then
+              echo '::error::Build or Compose failed. Inspect release state before retrying.'
+            elif grep -Fxq 'stale revision' "$tmp/error"; then
+              echo '::error::A newer main revision exists. Use its run.'
+            else
+              echo '::error::SSH or deployment refused. Inspect host state and workflow checks.'
+            fi
+            exit 1
+          fi
+          grep -Fxq "healthy $GITHUB_SHA" "$tmp/result"
+      - if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: echo "Production $GITHUB_SHA — $RESULT. Check the host release state on failure." >> "$GITHUB_STEP_SUMMARY"

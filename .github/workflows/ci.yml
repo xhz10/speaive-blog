@@ -53,6 +53,15 @@ jobs:
           distribution: temurin
           java-version: '25'
       - run: docker info --format '{{.ServerVersion}}'
+      - name: Bootstrap the pinned Maven distribution
+        working-directory: backend
+        run: |
+          # Retry only the Wrapper bootstrap on a fresh hosted runner.
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if timeout 120s ./mvnw --version; then exit 0; fi
+          done
+          exit 1
       - run: ./mvnw -B -ntp clean verify
         working-directory: backend
       - if: always()
